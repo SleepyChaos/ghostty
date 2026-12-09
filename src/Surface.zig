@@ -2194,19 +2194,49 @@ fn resolvePathForOpening(
     self: *Surface,
     path: []const u8,
 ) Allocator.Error!?[]const u8 {
-    if (!std.fs.path.isAbsolute(path)) {
-        const terminal_pwd = self.io.terminal.getPwd() orelse {
-            return null;
-        };
+    return try resolvePathWithPwd(
+        global.io(),
+        self.alloc,
+        self.io.terminal.getPwd(),
+        path,
+    );
+}
 
-        const resolved = try std.fs.path.resolve(self.alloc, &.{ terminal_pwd, path });
+fn resolvePathWithPwd(
+    io: std.Io,
+    alloc: Allocator,
+    terminal_pwd_: ?[]const u8,
+    path: []const u8,
+) Allocator.Error!?[]const u8 {
+    if (input.Link.hasExplicitScheme(path)) return null;
+    if (std.fs.path.isAbsolute(path)) return null;
 
-        std.Io.Dir.accessAbsolute(global.io(), resolved, .{}) catch {
-            self.alloc.free(resolved);
-            return null;
-        };
+    const terminal_pwd = terminal_pwd_ orelse return null;
 
+    // Check the literal path first in case a filename contains ":digits".
+    const resolved = try std.fs.path.resolve(alloc, &.{ terminal_pwd, path });
+    if (std.Io.Dir.accessAbsolute(io, resolved, .{})) |_| {
         return resolved;
+    } else |_| {
+        alloc.free(resolved);
+    }
+
+    // Peel up to two trailing `:<positive_int>` segments one at a time,
+    // checking existence at each step while preserving the stripped suffix.
+    var candidate = path;
+    for (0..2) |_| {
+        candidate = input.Link.stripLocationOnce(candidate) orelse return null;
+
+        const resolved_base = try std.fs.path.resolve(alloc, &.{ terminal_pwd, candidate });
+        defer alloc.free(resolved_base);
+
+        if (std.Io.Dir.accessAbsolute(io, resolved_base, .{})) |_| {
+            const location = path[candidate.len..];
+            const with_location = try alloc.alloc(u8, resolved_base.len + location.len);
+            @memcpy(with_location[0..resolved_base.len], resolved_base);
+            @memcpy(with_location[resolved_base.len..], location);
+            return with_location;
+        } else |_| {}
     }
 
     return null;
@@ -4566,6 +4596,10 @@ fn processLinks(self: *Surface, pos: apprt.CursorPos) !bool {
             const resolved_path = try self.resolvePathForOpening(str);
             defer if (resolved_path) |p| self.alloc.free(p);
 
+            if (resolved_path == null and input.Link.isBareFilenameLocation(str)) {
+                return false;
+            }
+
             const url_to_open = resolved_path orelse str;
             try self.openUrl(.{ .kind = .unknown, .url = url_to_open });
         },
@@ -6746,4 +6780,46 @@ test "promptClickRelativeRow" {
         );
         try testing.expectEqual(case.expected, promptClickRelativeRow(&pages, prompt, click));
     }
+}
+
+test "resolvePathWithPwd preserves line and column for existing files" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "src");
+    for ([_][]const u8{ "README", "Makefile", "ColonFile:12", "src/main.rs" }) |name| {
+        const f = try tmp.dir.createFile(io, name, .{});
+        f.close(io);
+    }
+
+    const pwd_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(pwd_path);
+
+    {
+        const got = (try resolvePathWithPwd(io, alloc, pwd_path, "README:20")).?;
+        defer alloc.free(got);
+        try testing.expect(std.mem.endsWith(u8, got, "/README:20"));
+    }
+    {
+        const got = (try resolvePathWithPwd(io, alloc, pwd_path, "Makefile:12:3")).?;
+        defer alloc.free(got);
+        try testing.expect(std.mem.endsWith(u8, got, "/Makefile:12:3"));
+    }
+    {
+        const got = (try resolvePathWithPwd(io, alloc, pwd_path, "ColonFile:12:3")).?;
+        defer alloc.free(got);
+        try testing.expect(std.mem.endsWith(u8, got, "/ColonFile:12:3"));
+    }
+    {
+        const got = (try resolvePathWithPwd(io, alloc, pwd_path, "src/main.rs:42")).?;
+        defer alloc.free(got);
+        try testing.expect(std.mem.endsWith(u8, got, "/src/main.rs:42"));
+    }
+
+    // Non-existent bare filename (e.g. host:port) returns null.
+    try testing.expect((try resolvePathWithPwd(io, alloc, pwd_path, "localhost:8088")) == null);
 }

@@ -817,7 +817,10 @@ extension Ghostty {
                 // Expand ~ to the user's home directory so that file paths
                 // like ~/Documents/file.txt resolve correctly.
                 let expandedPath = NSString(string: action.url).standardizingPath
-                url = URL(filePath: expandedPath)
+                let resolvedPath = action.kind == .unknown
+                    ? resolveExistingFilePath(expandedPath)
+                    : expandedPath
+                url = URL(filePath: resolvedPath)
             }
 
             // Unknown URLs are as untrusted as OSC 8 but may be plain paths,
@@ -877,6 +880,46 @@ extension Ghostty {
             // Always report OSC 8 actions as handled. Returning false would
             // cause the core to retry with the unrestricted fallback opener.
             return true
+        }
+
+        /// Returns `path` as-is if it exists on disk; otherwise tries stripping a
+        /// trailing `:line` or `:line:col` suffix when the stripped file exists.
+        static func resolveExistingFilePath(_ path: String) -> String {
+            let fm = FileManager.default
+            if fm.fileExists(atPath: path) {
+                return path
+            }
+
+            func stripTrailingPositiveInt(_ s: Substring) -> Substring? {
+                guard let colon = s.lastIndex(of: ":"), colon > s.startIndex else {
+                    return nil
+                }
+                let digits = s[s.index(after: colon)...]
+                guard let first = digits.first,
+                      first.isASCII && first.isNumber && first != "0",
+                      digits.dropFirst().allSatisfy({ $0.isASCII && $0.isNumber })
+                else {
+                    return nil
+                }
+                return s[..<colon]
+            }
+
+            guard let once = stripTrailingPositiveInt(path[...]) else {
+                return path
+            }
+            let oncePath = String(once)
+            if fm.fileExists(atPath: oncePath) {
+                return oncePath
+            }
+
+            if let twice = stripTrailingPositiveInt(once) {
+                let twicePath = String(twice)
+                if fm.fileExists(atPath: twicePath) {
+                    return twicePath
+                }
+            }
+
+            return path
         }
 
         private static func undo(_ app: ghostty_app_t, target: ghostty_target_s) -> Bool {

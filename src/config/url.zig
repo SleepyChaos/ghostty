@@ -113,12 +113,19 @@ const bare_relative_path_branch =
     path_chars ++ "+" ++
     no_trailing_path_punctuation;
 
+// Branch 4: Bare filenames with line and optional column numbers, such as README:20.
+const bare_filename_location_branch =
+    \\(?<![^\s\x00(\[{"'])\.?[\p{L}_][\p{L}0-9_.-]*:[1-9][0-9]*(?::[1-9][0-9]*)?(?=$|[\s\x00)\]}"',;!?]|[.:](?=$|[\s\x00]))
+;
+
 pub const regex =
     scheme_url_branch ++
     "|" ++
     rooted_or_relative_path_branch ++
     "|" ++
-    bare_relative_path_branch;
+    bare_relative_path_branch ++
+    "|" ++
+    bare_filename_location_branch;
 
 test "url regex" {
     const testing = std.testing;
@@ -540,6 +547,43 @@ test "url regex" {
             .input = "ls ~/.",
             .expect = "~/.",
         },
+        // bare filenames with source locations
+        .{
+            .input = "README:20",
+            .expect = "README:20",
+        },
+        .{
+            .input = "Makefile:12:3",
+            .expect = "Makefile:12:3",
+        },
+        .{
+            .input = "(main.rs:42)",
+            .expect = "main.rs:42",
+        },
+        .{
+            .input = "README:20: error",
+            .expect = "README:20",
+        },
+        .{
+            .input = "src/main.rs:42",
+            .expect = "src/main.rs:42",
+        },
+        .{
+            .input = "http://localhost:8080",
+            .expect = "http://localhost:8080",
+        },
+        .{
+            .input = "README:20\x00\x00",
+            .expect = "README:20",
+        },
+        .{
+            .input = "Makefile:12:3\x00\x00",
+            .expect = "Makefile:12:3",
+        },
+        .{
+            .input = "See Makefile:12:3.\x00\x00",
+            .expect = "Makefile:12:3",
+        },
     };
 
     for (cases) |case| {
@@ -556,6 +600,12 @@ test "url regex" {
     }
 
     const no_match_cases = [_][]const u8{
+        // a bare filename needs a complete, positive source location
+        "README",
+        "README:0",
+        "README:20:0",
+        "README:20:abc",
+        "10:30",
         // bare relative paths without any dot should not match as file paths
         "input/output",
         "foo/bar",

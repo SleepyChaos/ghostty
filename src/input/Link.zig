@@ -77,3 +77,132 @@ pub fn equal(self: *const Link, other: *const Link) bool {
         std.meta.eql(self.highlight, other.highlight) and
         std.mem.eql(u8, self.regex, other.regex);
 }
+
+/// Returns true if input starts with an explicit URI scheme.
+pub fn hasExplicitScheme(input: []const u8) bool {
+    if (std.mem.indexOf(u8, input, "://") != null) return true;
+    const colon_schemes = [_][]const u8{
+        "mailto:",
+        "file:",
+        "ssh:",
+        "tel:",
+        "magnet:",
+        "news:",
+    };
+    for (colon_schemes) |scheme| {
+        if (std.ascii.startsWithIgnoreCase(input, scheme)) return true;
+    }
+    return false;
+}
+
+fn trailingLocationColon(s: []const u8) ?usize {
+    const colon = std.mem.lastIndexOfScalar(u8, s, ':') orelse return null;
+    if (colon == 0) return null;
+
+    const digits = s[colon + 1 ..];
+    if (digits.len == 0 or digits[0] < '1' or digits[0] > '9') return null;
+    for (digits[1..]) |c| {
+        if (c < '0' or c > '9') return null;
+    }
+    return colon;
+}
+
+/// Strips a single trailing `:<positive_int>` location segment, returning the
+/// prefix slice, or `null` if none is present or the input has an explicit URI scheme.
+pub fn stripLocationOnce(input: []const u8) ?[]const u8 {
+    if (hasExplicitScheme(input)) return null;
+
+    const colon = trailingLocationColon(input) orelse return null;
+    return input[0..colon];
+}
+
+/// Strips a trailing `:line` or `:line:col` location suffix, returning the
+/// base path slice, or `null` if none is present.
+pub fn stripPathLocation(input: []const u8) ?[]const u8 {
+    const once = stripLocationOnce(input) orelse return null;
+    return stripLocationOnce(once) orelse once;
+}
+
+/// Returns `abs_path` as-is if it exists on disk; otherwise peels up to two
+/// trailing `:<positive_int>` location segments one at a time and returns the
+/// first existing base path slice, or `abs_path` if none exists.
+pub fn resolveExistingPath(io: std.Io, abs_path: []const u8) []const u8 {
+    if (std.Io.Dir.accessAbsolute(io, abs_path, .{})) |_| {
+        return abs_path;
+    } else |_| {}
+
+    var candidate = abs_path;
+    for (0..2) |_| {
+        candidate = stripLocationOnce(candidate) orelse break;
+        if (std.Io.Dir.accessAbsolute(io, candidate, .{})) |_| {
+            return candidate;
+        } else |_| {}
+    }
+
+    return abs_path;
+}
+
+/// Returns true if input is a bare `filename:line[:col]` with no path separators.
+pub fn isBareFilenameLocation(input: []const u8) bool {
+    const base = stripPathLocation(input) orelse return false;
+    return std.mem.indexOfAny(u8, base, "/\\") == null;
+}
+
+test "stripPathLocation and isBareFilenameLocation" {
+    const testing = std.testing;
+
+    try testing.expectEqualStrings("Makefile:12", stripLocationOnce("Makefile:12:3").?);
+    try testing.expectEqualStrings("Makefile", stripLocationOnce("Makefile:12").?);
+    try testing.expect(stripLocationOnce("Makefile") == null);
+
+    try testing.expectEqualStrings("README", stripPathLocation("README:20").?);
+    try testing.expect(isBareFilenameLocation("README:20"));
+
+    try testing.expectEqualStrings("Makefile", stripPathLocation("Makefile:12:3").?);
+    try testing.expect(isBareFilenameLocation("Makefile:12:3"));
+
+    try testing.expectEqualStrings("src/main.rs", stripPathLocation("src/main.rs:42:10").?);
+    try testing.expect(!isBareFilenameLocation("src/main.rs:42:10"));
+
+    try testing.expect(stripPathLocation("src/main.rs") == null);
+    try testing.expect(stripPathLocation("http://localhost:8080") == null);
+    try testing.expect(!isBareFilenameLocation("http://localhost:8080"));
+    try testing.expect(!isBareFilenameLocation("tel:18005551234"));
+}
+
+test "resolveExistingPath prefers single peel when file with colon exists" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    for ([_][]const u8{ "README", "Makefile", "Makefile:12" }) |name| {
+        const f = try tmp.dir.createFile(io, name, .{});
+        f.close(io);
+    }
+
+    const pwd_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(pwd_path);
+
+    {
+        const input_path = try std.fmt.allocPrint(alloc, "{s}/Makefile:12:3", .{pwd_path});
+        defer alloc.free(input_path);
+        const expected = try std.fmt.allocPrint(alloc, "{s}/Makefile:12", .{pwd_path});
+        defer alloc.free(expected);
+        try testing.expectEqualStrings(expected, resolveExistingPath(io, input_path));
+    }
+    {
+        const input_path = try std.fmt.allocPrint(alloc, "{s}/README:20:5", .{pwd_path});
+        defer alloc.free(input_path);
+        const expected = try std.fmt.allocPrint(alloc, "{s}/README", .{pwd_path});
+        defer alloc.free(expected);
+        try testing.expectEqualStrings(expected, resolveExistingPath(io, input_path));
+    }
+    {
+        const input_path = try std.fmt.allocPrint(alloc, "{s}/MISSING:10", .{pwd_path});
+        defer alloc.free(input_path);
+        try testing.expectEqualStrings(input_path, resolveExistingPath(io, input_path));
+    }
+}

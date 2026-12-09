@@ -2707,9 +2707,14 @@ const Action = struct {
         value: apprt.action.OpenUrl,
     ) void {
         if (std.mem.startsWith(u8, value.url, "/")) {
-            self.openUrlFallback(value.kind, value.url);
+            const path = if (value.kind == .unknown)
+                input.Link.resolveExistingPath(global.io(), value.url)
+            else
+                value.url;
+            self.openUrlFallback(value.kind, path);
             return;
         }
+
         if (std.mem.startsWith(u8, value.url, "file://")) {
             self.openUrlFallback(value.kind, value.url);
             return;
